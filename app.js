@@ -1986,6 +1986,7 @@ RENDER.admin = async () => {
           c.url ? h("a", { href: c.url, target: "_blank", rel: "noopener", text: c.message.split("\n")[0] }) : h("span", { text: c.message })))) :
           h("p", { class: "muted small", text: "No changes yet." }),
         h("p", { class: "note" }, h("a", { href: `https://github.com/${ov.config.dataRepo || DATA_REPO}`, target: "_blank", rel: "noopener" }, "Open the data repository on GitHub")))),
+    rookieDropoffCard(),
     card("Storage service",
       h("div", { class: "admin-config" },
         h("span", null, h("b", { text: "Data repository: " }), ov.config.dataRepo || "-"),
@@ -2006,6 +2007,333 @@ RENDER.admin = async () => {
         h("a", { class: "btn small", href: `https://github.com/${ov.config.dataRepo || DATA_REPO}/edit/main/admins.json`, target: "_blank", rel: "noopener" }, "Edit admins.json"))),
   ];
 };
+
+// ---------------------------------------------------------------------------
+// Admin: rookie drop-off. For each rookie class (teams whose rookie season was Y),
+// the share that did not compete again in season Y+1, plus how many were still
+// competing 2 and 3 seasons later. Uses FTCScout's public team list (rookie year and
+// the seasons each team competed in); FTCScout's records start with the 2019 season.
+// Read straight from the browser and kept on this device for a day per region.
+// ---------------------------------------------------------------------------
+const FTCSCOUT_GQL = "https://api.ftcscout.org/graphql";
+const ROOKIE_FIRST_SEASON = 2019;                 // first season FTCScout has records for
+const ROOKIE_CACHE_MS = 7 * 24 * 60 * 60 * 1000;   // past seasons don't change; refresh on demand
+const US_STATES = { AK: "Alaska", AL: "Alabama", AR: "Arkansas", AZ: "Arizona", CA: "California", CO: "Colorado", CT: "Connecticut",
+  DE: "Delaware", FL: "Florida", GA: "Georgia", HI: "Hawaii", IA: "Iowa", ID: "Idaho", IL: "Illinois", IN: "Indiana", KY: "Kentucky",
+  LA: "Louisiana", MA: "Massachusetts", MD: "Maryland", MI: "Michigan", MN: "Minnesota", MS: "Mississippi", MT: "Montana",
+  NC: "North Carolina", ND: "North Dakota", NE: "Nebraska", NH: "New Hampshire", NJ: "New Jersey", NM: "New Mexico", NV: "Nevada",
+  NY: "New York", OH: "Ohio", OK: "Oklahoma", OR: "Oregon", PA: "Pennsylvania", PR: "Puerto Rico", RI: "Rhode Island",
+  SC: "South Carolina", TN: "Tennessee", TX: "Texas", UT: "Utah", VA: "Virginia", VT: "Vermont", WA: "Washington", WI: "Wisconsin",
+  WV: "West Virginia", WY: "Wyoming" };
+const REGION_NAMES = { All: "Worldwide", UnitedStates: "United States", International: "Outside the US",
+  USCALA: "California: Los Angeles", USCALS: "California: Los Angeles South", USCANO: "California: Northern", USCASD: "California: San Diego",
+  USTXCE: "Texas: Central", USTXHO: "Texas: Houston", USTXNO: "Texas: North", USTXSO: "Texas: South", USTXWP: "Texas: West & Panhandle",
+  USNYEX: "New York: Excelsior", USNYLI: "New York: Long Island", USNYNY: "New York: NYC", USMOKS: "Missouri & Kansas",
+  USARL: "Arkansas (league)", USCHS: "Chesapeake (MD, VA, DC)", USFCT: "Connecticut (FCT)",
+  AE: "UAE", AR: "Argentina", AU: "Australia", BR: "Brazil", CAAB: "Canada: Alberta", CABC: "Canada: British Columbia",
+  CANL: "Canada: Newfoundland", CAON: "Canada: Ontario", CAQC: "Canada: Quebec", CMPIC: "Championship (Premier)", CMPZ2: "Championship (Z2)",
+  CN: "China", CO: "Colombia", CY: "Cyprus", DE: "Germany", EC: "Ecuador", ECB: "Ecuador (B)", EG: "Egypt", ES: "Spain",
+  FPE: "FIRST Premier Events", FR: "France", GB: "United Kingdom", GR: "Greece", HKG: "Hong Kong", HT: "Haiti", HU: "Hungary",
+  ID: "Indonesia", IL: "Israel", IN: "India", IND: "India (IND)", IT: "Italy", JM: "Jamaica", JP: "Japan", KR: "South Korea",
+  KW: "Kuwait", KZ: "Kazakhstan", LT: "Lithuania", LY: "Libya", MA: "Morocco", MD: "Moldova", MX: "Mexico", MY: "Malaysia",
+  NG: "Nigeria", NL: "Netherlands", NZ: "New Zealand", ONADOD: "Ontario (ONADOD)", PA: "Panama", PL: "Poland", PT: "Portugal",
+  PY: "Paraguay", QA: "Qatar", RO: "Romania", RU: "Russia", SA: "Saudi Arabia", SV: "El Salvador", TH: "Thailand", TR: "Türkiye",
+  TT: "Trinidad & Tobago", TW: "Taiwan", UA: "Ukraine", VE: "Venezuela", VN: "Vietnam", ZA: "South Africa" };
+function regionName(code) {
+  if (REGION_NAMES[code]) return REGION_NAMES[code];
+  if (/^US[A-Z]{2}$/.test(code) && US_STATES[code.slice(2)]) return US_STATES[code.slice(2)];
+  return code;
+}
+const seasonLabel = (y) => `${y}–${String((y + 1) % 100).padStart(2, "0")}`;
+const pct = (n, d) => d ? `${(100 * n / d).toFixed(1)}%` : "-";
+
+async function ftcScoutGql(query, variables) {
+  const r = await fetch(FTCSCOUT_GQL, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query, variables }) });
+  if (!r.ok) throw new Error(`FTCScout answered HTTP ${r.status}`);
+  const d = await r.json();
+  if (d.errors && d.errors.length) throw new Error(d.errors[0].message || "FTCScout query failed");
+  return d.data;
+}
+
+// Region lists are big (tens of thousands of teams worldwide), so they live in IndexedDB.
+const rookieDb = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const req = indexedDB.open("autoscout-admin", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("regions");
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  }));
+  const tx = async (mode, fn) => { const db = await open(); return new Promise((res, rej) => {
+    const t = db.transaction("regions", mode); const r = fn(t.objectStore("regions"));
+    t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); }); };
+  return {
+    get: (k) => tx("readonly", (s) => s.get(k)).catch(() => null),
+    put: (k, v) => tx("readwrite", (s) => s.put(v, k)).catch(() => null),
+  };
+})();
+
+// FTCScout is a free community service and a whole-country team query is heavy enough
+// to time out (and to slow the service for everyone). So: one request at a time, never
+// a whole-country or worldwide query. "United States", "Outside the US" and "Worldwide"
+// are built from their states and countries, each fetched once and kept for a week.
+const ROOKIE_GROUPS = ["All", "UnitedStates", "International"];
+const ROOKIE_SKIP = new Set(["CMPIC", "CMPZ2", "FPE"]);   // championship / premier-event pseudo-regions, not home regions
+function rookieParts(region, list) {
+  // Every US region except sub-regions whose parent is also listed (USTXNO is inside USTX),
+  // so regions like USMOKS (Missouri & Kansas) that have no state-level code still count.
+  const states = list.filter((c) => c.startsWith("US") && c !== "UnitedStates" && (c.length === 4 || !list.includes(c.slice(0, 4))));
+  const abroad = list.filter((c) => !c.startsWith("US") && !ROOKIE_GROUPS.includes(c) && !ROOKIE_SKIP.has(c));
+  if (region === "UnitedStates") return states;
+  if (region === "International") return abroad;
+  if (region === "All") return [...states, ...abroad];
+  return [region];
+}
+let rookieQueue = Promise.resolve();
+function rookieSerial(fn) { const p = rookieQueue.then(fn, fn); rookieQueue = p.catch(() => {}); return p; }
+
+const rookieMem = new Map();      // region -> Promise<{at, teams: [[number, rookieYear, [seasons]]]}>
+function rookieOneRegion(region, fresh, savedOnly = false) {
+  if (!fresh && rookieMem.has(region)) return rookieMem.get(region);
+  if (savedOnly) return rookieDb.get(region).then((hit) => { if (!hit) throw new Error("not saved on this device"); return hit; });
+  const p = (async () => {
+    const hit = await rookieDb.get(region);
+    if (!fresh && hit && Date.now() - hit.at < ROOKIE_CACHE_MS) return hit;
+    try {
+      const d = await rookieSerial(() => ftcScoutGql("query($r:RegionOption){teamsSearch(region:$r,limit:100000){number rookieYear activeSeasons}}", { r: region }));
+      const rec = { at: Date.now(), teams: (d.teamsSearch || []).map((t) => [t.number, t.rookieYear, [...new Set(t.activeSeasons || [])].sort()]) };
+      rookieDb.put(region, rec);
+      return rec;
+    } catch (e) {
+      if (hit) return { ...hit, stale: true };           // FTCScout unavailable: use the older copy
+      throw e;
+    }
+  })();
+  rookieMem.set(region, p);
+  p.catch(() => rookieMem.delete(region));
+  return p;
+}
+/** Teams of a region (a group is the union of its parts). onPart(done, total) reports progress. */
+async function rookieRegionTeams(region, fresh = false, onPart = null, savedOnly = false) {
+  const parts = rookieParts(region, await rookieRegions());
+  let done = 0;
+  const recs = await Promise.all(parts.map((r) => rookieOneRegion(r, fresh, savedOnly).then((rec) => { done++; if (onPart) onPart(done, parts.length); return rec; },
+    (e) => { done++; if (onPart) onPart(done, parts.length); throw new Error(`${regionName(r)}: ${e.message}`); })));
+  const merged = new Map();
+  for (const rec of recs) for (const t of rec.teams) merged.set(t[0], t);
+  return { at: Math.min(...recs.map((r) => r.at)), stale: recs.some((r) => r.stale), teams: [...merged.values()] };
+}
+// FTCScout's RegionOption values (December 2026). Built in, so nothing is fetched just to list them.
+const ROOKIE_REGIONS = ("All UnitedStates International USCA USNY USTX AE AR AU BR CAAB CABC CANL CAON CAQC CMPIC CMPZ2 CN CO CY DE EC ECB EG " +
+  "ES FPE FR GB GR HKG HT HU ID IL IN IND IT JM JP KR KW KZ LT LY MA MD MX MY NG NL NZ ONADOD PA PL PT PY QA RO RU SA SV TH TR TT TW UA " +
+  "USAK USAL USAR USARL USAZ USCALA USCALS USCANO USCASD USCHS USCO USCT USDE USFCT USFL USGA USHI USIA USID USIL USIN USKY USLA USMA USMD " +
+  "USMI USMN USMOKS USMS USMT USNC USND USNE USNH USNJ USNM USNV USNYEX USNYLI USNYNY USOH USOK USOR USPA USPR USRI USSC USTN USTXCE " +
+  "USTXHO USTXNO USTXSO USTXWP USUT USVA USVT USWA USWI USWV USWY VE VN ZA").split(" ");
+async function rookieRegions() { return ROOKIE_REGIONS; }
+
+/** Rookie classes for one set of teams. lastSeason = newest season in the data (may still be under way). */
+function rookieCohorts(teams, { from, to, neverPlayed }) {
+  const out = new Map();
+  for (const [, rookie, seasons] of teams) {
+    if (!rookie || rookie < from || rookie > to) continue;
+    const played = new Set(seasons);
+    if (!played.has(rookie) && !neverPlayed) continue;
+    const c = out.get(rookie) || { year: rookie, rookies: 0, noRookieSeason: 0, back1: 0, back2: 0, back3: 0, ever: 0 };
+    c.rookies++;
+    if (!played.has(rookie)) c.noRookieSeason++;
+    if (played.has(rookie + 1)) c.back1++;
+    if (played.has(rookie + 2)) c.back2++;
+    if (played.has(rookie + 3)) c.back3++;
+    if (seasons.some((s) => s > rookie)) c.ever++;
+    out.set(rookie, c);
+  }
+  return out;
+}
+
+function rookieDropoffCard() {
+  const R = S.rookie || (S.rookie = readLocal("autoscout.admin.rookie", null) || {});
+  R.regions = Array.isArray(R.regions) && R.regions.length ? R.regions : ["UnitedStates"];
+  R.neverPlayed = !!R.neverPlayed;
+  const save = () => writeLocal("autoscout.admin.rookie", { regions: R.regions, from: R.from, to: R.to, neverPlayed: R.neverPlayed, split: R.split });
+
+  const body = h("div", { class: "rookie-body" });
+  const status = h("p", { class: "muted small", text: "" });
+  const chips = h("div", { class: "rookie-chips" });
+  const adder = h("select", { "aria-label": "Add a region" }, h("option", { value: "" }, "Add a region…"));
+  const fromSel = h("select", { "aria-label": "First rookie season" });
+  const toSel = h("select", { "aria-label": "Last rookie season" });
+  const splitBox = check("Compare regions side by side", R.split !== false, (v) => { R.split = v; save(); draw(); });
+  const neverBox = check("Include rookies that never played their first season", R.neverPlayed, (v) => { R.neverPlayed = v; save(); draw(); });
+  let loaded = new Map();       // region -> teams
+  let lastSeason = null;
+  let token = 0;
+
+  const drawChips = () => chips.replaceChildren(...R.regions.map((code) => h("span", { class: "rookie-chip" }, regionName(code),
+    R.regions.length > 1 ? h("button", { type: "button", class: "rookie-chip-x", "aria-label": `Remove ${regionName(code)}`,
+      onclick: () => { R.regions = R.regions.filter((x) => x !== code); save(); drawChips(); load(); } }, "×") : null)));
+
+  rookieRegions().then((list) => {
+    const groups = [["Groups", list.filter((c) => ["All", "UnitedStates", "International"].includes(c))],
+      ["US states & regions", list.filter((c) => c.startsWith("US") && c !== "UnitedStates")],
+      ["Other countries & regions", list.filter((c) => !c.startsWith("US") && !["All", "UnitedStates", "International"].includes(c))]];
+    for (const [lab, codes] of groups) {
+      if (!codes.length) continue;
+      adder.append(h("optgroup", { label: lab }, codes.slice().sort((a, b) => lab === "Groups" ? 0 : regionName(a).localeCompare(regionName(b)))
+        .map((c) => h("option", { value: c }, regionName(c)))));
+    }
+  });
+  adder.addEventListener("change", () => {
+    const v = adder.value; adder.value = "";
+    if (!v || R.regions.includes(v)) return;
+    R.regions = [...R.regions, v]; save(); drawChips(); load();
+  });
+
+  function fillYears() {
+    const top = (lastSeason || new Date().getFullYear()) - 1;      // newest class that has had a chance to return
+    const years = []; for (let y = ROOKIE_FIRST_SEASON; y <= top; y++) years.push(y);
+    if (R.from == null || R.from < ROOKIE_FIRST_SEASON || R.from > top) R.from = ROOKIE_FIRST_SEASON;
+    if (R.to == null || R.to > top || R.to < R.from) R.to = top;
+    for (const [sel, val] of [[fromSel, R.from], [toSel, R.to]]) {
+      sel.replaceChildren(...years.map((y) => h("option", { value: y, selected: y === val }, seasonLabel(y))));
+    }
+  }
+  fromSel.addEventListener("change", () => { R.from = +fromSel.value; if (R.to < R.from) R.to = R.from; save(); fillYears(); draw(); });
+  toSel.addEventListener("change", () => { R.to = +toSel.value; if (R.from > R.to) R.from = R.to; save(); fillYears(); draw(); });
+
+  // mode "saved": only what this device already has (used when the page opens or regions change);
+  // "fetch": ask FTCScout for whatever is missing or over a week old; "refresh": ask again for everything.
+  async function load(mode = "saved") {
+    const my = ++token;
+    const want = R.regions.slice();
+    const fresh = mode === "refresh", savedOnly = mode === "saved";
+    const progress = h("p", { class: "muted small", text: savedOnly ? "Opening saved data…" : "Loading team lists from FTCScout…" });
+    body.replaceChildren(progress, savedOnly ? null : h("p", { class: "muted small", text: "Regions load one state or country at a time so FTCScout isn't overloaded. The United States or Worldwide can take several minutes the first time; after that they open from this device for a week." }));
+    status.textContent = "";
+    const prog = new Map();
+    const onPart = (r) => (d, n) => { prog.set(r, [d, n]); if (my !== token || savedOnly) return;
+      let a = 0, b = 0; for (const [x, y] of prog.values()) { a += x; b += y; }
+      progress.textContent = `Loading team lists from FTCScout… ${a} of ${b} regions`; };
+    const results = await Promise.allSettled(want.map((r) => rookieRegionTeams(r, fresh, onPart(r), savedOnly)));
+    if (my !== token) return;
+    loaded = new Map();
+    const failed = [], missing = [];
+    results.forEach((res, i) => res.status === "fulfilled" ? loaded.set(want[i], res.value) :
+      (savedOnly ? missing : failed).push(savedOnly ? regionName(want[i]) : `${regionName(want[i])}: ${res.reason.message}`));
+    if (missing.length) loaded = new Map();      // show all selected regions together or none
+    lastSeason = null;
+    for (const { teams } of loaded.values()) for (const t of teams) for (const s of t[2]) if (lastSeason == null || s > lastSeason) lastSeason = s;
+    const oldest = Math.min(...[...loaded.values()].map((v) => v.at));
+    status.textContent = loaded.size ? `FTCScout data from ${fmtWhen(new Date(oldest).toISOString())}.` +
+      ([...loaded.values()].some((v) => v.stale) ? " FTCScout didn't answer, so this is the copy saved on this device." : "") : "";
+    fillYears();
+    if (missing.length) {
+      body.replaceChildren(h("p", { class: "muted small", text: `Not saved on this device yet: ${missing.join(", ")}.` }),
+        h("div", { class: "row" }, btn("Load from FTCScout", () => load("fetch"), "primary")));
+      return;
+    }
+    draw(failed);
+  }
+
+  function cohortTable(cohorts, id) {
+    const years = []; for (let y = R.from; y <= R.to; y++) years.push(y);
+    const tot = { rookies: 0, back1: 0, back2: 0, n2: 0, back3: 0, n3: 0, ever: 0 };
+    const rows = years.map((y) => {
+      const c = cohorts.get(y) || { rookies: 0, back1: 0, back2: 0, back3: 0, ever: 0 };
+      const has2 = lastSeason != null && y + 2 <= lastSeason, has3 = lastSeason != null && y + 3 <= lastSeason;
+      tot.rookies += c.rookies; tot.back1 += c.back1; tot.ever += c.ever;
+      if (has2) { tot.back2 += c.back2; tot.n2 += c.rookies; }
+      if (has3) { tot.back3 += c.back3; tot.n3 += c.rookies; }
+      const live = lastSeason != null && y + 1 === lastSeason;
+      return [y, [seasonLabel(y) + (live ? " *" : ""), c.rookies, c.rookies - c.back1, pct(c.rookies - c.back1, c.rookies),
+        has2 ? pct(c.back2, c.rookies) : "-", has3 ? pct(c.back3, c.rookies) : "-", pct(c.rookies - c.ever, c.rookies)], live ? ["live"] : []];
+    });
+    const label = years.length > 1 ? `${seasonLabel(R.from)} to ${seasonLabel(R.to)} combined` : "Combined";
+    const total = ["all", [label, tot.rookies, tot.rookies - tot.back1, pct(tot.rookies - tot.back1, tot.rookies),
+      pct(tot.back2, tot.n2), pct(tot.back3, tot.n3), pct(tot.rookies - tot.ever, tot.rookies)], ["total"]];
+    return { tot, table: dataTable({ columns: [
+      { label: "Rookie season" }, { label: "Rookies", align: "e" }, { label: "Didn't return", align: "e" }, { label: "Drop-off", align: "e" },
+      { label: "Active in year 3", align: "e" }, { label: "Active in year 4", align: "e" }, { label: "Never came back", align: "e" }],
+      rows: years.length > 1 ? [...rows, total] : rows }, { id, empty: "No rookies in these seasons." }) };
+  }
+
+  function bars(cohorts) {
+    const years = []; for (let y = R.from; y <= R.to; y++) years.push(y);
+    return h("div", { class: "rookie-bars", role: "img", "aria-label": "Drop-off rate by rookie season" }, years.map((y) => {
+      const c = cohorts.get(y); const v = c && c.rookies ? 100 * (c.rookies - c.back1) / c.rookies : null;
+      return h("div", { class: "rookie-bar-row" }, h("span", { class: "rookie-bar-lab", text: seasonLabel(y) }),
+        h("span", { class: "rookie-bar-track" }, v == null ? null : h("span", { class: "rookie-bar-fill", style: { width: v.toFixed(1) + "%" } })),
+        h("span", { class: "rookie-bar-val", text: v == null ? "-" : v.toFixed(1) + "%" }));
+    }));
+  }
+
+  function draw(failed = []) {
+    const out = failed.map((f) => h("p", { class: "status err", text: f }));
+    if (!loaded.size) { body.replaceChildren(...out, h("p", { class: "muted small", text: "No region data loaded." })); return; }
+    // All selected regions together, each team counted once even if regions overlap.
+    const merged = new Map();
+    for (const { teams } of loaded.values()) for (const t of teams) merged.set(t[0], t);
+    const opts = { from: R.from, to: R.to, neverPlayed: R.neverPlayed };
+    const all = rookieCohorts([...merged.values()], opts);
+    const names = [...loaded.keys()].map(regionName).join(" + ");
+    const { tot, table } = cohortTable(all, "rookieAll");
+    out.push(metricsRow([
+      { label: "ROOKIES", value: tot.rookies },
+      { label: "DROP-OFF AFTER YEAR 1", value: pct(tot.rookies - tot.back1, tot.rookies) },
+      { label: "STILL ACTIVE IN YEAR 3", value: pct(tot.back2, tot.n2) },
+      { label: "NEVER CAME BACK", value: pct(tot.rookies - tot.ever, tot.rookies) },
+    ]));
+    out.push(h("h4", { class: "rookie-sub", text: loaded.size > 1 ? `${names} (combined, each team once)` : names }), bars(all), table);
+    if (loaded.size > 1 && R.split !== false) {
+      const rows = [...loaded.entries()].map(([code, { teams }]) => {
+        const c = rookieCohorts(teams, opts); let n = 0, b = 0, e = 0;
+        for (const v of c.values()) { n += v.rookies; b += v.back1; e += v.ever; }
+        const perYear = []; for (let y = R.from; y <= R.to; y++) { const v = c.get(y); perYear.push(v && v.rookies ? pct(v.rookies - v.back1, v.rookies) : "-"); }
+        return [code, [regionName(code), n, pct(n - b, n), pct(n - e, n), ...perYear]];
+      });
+      const yearCols = []; for (let y = R.from; y <= R.to; y++) yearCols.push({ label: seasonLabel(y), align: "e" });
+      out.push(h("h4", { class: "rookie-sub", text: "By region" }),
+        dataTable({ columns: [{ label: "Region" }, { label: "Rookies", align: "e" }, { label: "Drop-off (combined)", align: "e" },
+          { label: "Never came back", align: "e" }, ...yearCols], rows }, { id: "rookieRegions" }));
+    }
+    const live = lastSeason != null && R.to + 1 === lastSeason;
+    out.push(h("p", { class: "note" },
+      "Drop-off: rookies that didn't compete the next season. A team counts as competing in a season when FTCScout lists it at an event that season. ",
+      live ? `* ${seasonLabel(lastSeason)} is still under way, so some of the ${seasonLabel(lastSeason - 1)} rookies may not have played yet and the rate will fall as the season goes on. ` : "",
+      `FTCScout's records start with ${seasonLabel(ROOKIE_FIRST_SEASON)}, so earlier rookie classes can't be measured.`));
+    body.replaceChildren(...out);
+  }
+
+  function csv() {
+    const merged = new Map();
+    for (const { teams } of loaded.values()) for (const t of teams) merged.set(t[0], t);
+    const lines = [["region", "rookie_season", "rookies", "returned_year2", "dropoff_pct", "active_year3", "active_year4", "ever_returned"].join(",")];
+    const emit = (name, teams) => {
+      const c = rookieCohorts(teams, { from: R.from, to: R.to, neverPlayed: R.neverPlayed });
+      for (let y = R.from; y <= R.to; y++) {
+        const v = c.get(y) || { rookies: 0, back1: 0, back2: 0, back3: 0, ever: 0 };
+        lines.push([`"${name}"`, seasonLabel(y), v.rookies, v.back1, v.rookies ? (100 * (v.rookies - v.back1) / v.rookies).toFixed(1) : "",
+          lastSeason != null && y + 2 <= lastSeason ? v.back2 : "", lastSeason != null && y + 3 <= lastSeason ? v.back3 : "", v.ever].join(","));
+      }
+    };
+    emit([...loaded.keys()].map(regionName).join(" + "), [...merged.values()]);
+    if (loaded.size > 1) for (const [code, { teams }] of loaded) emit(regionName(code), teams);
+    // The BOM lets Excel read the en dashes in season names.
+    const a = h("a", { href: URL.createObjectURL(new Blob(["\uFEFF" + lines.join("\n") + "\n"], { type: "text/csv" })), download: `rookie-dropoff-${R.from}-${R.to}.csv` });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+
+  drawChips();
+  fillYears();
+  load();
+  return card("Rookie drop-off",
+    h("p", { class: "muted small", text: "How many first-year teams don't come back. Pick one or more regions and a range of rookie seasons; the combined row pools every rookie in the range." }),
+    h("div", { class: "row rookie-controls" },
+      field("Regions", h("div", { class: "rookie-regions" }, chips, adder), "wide"),
+      field("From", fromSel), field("To", toSel)),
+    h("div", { class: "row rookie-controls" }, splitBox, neverBox, h("span", { class: "spacer" }),
+      btn("Refresh from FTCScout", () => load("refresh"), "small"), btn("Download CSV", () => loaded.size && csv(), "small")),
+    status, body);
+}
 
 /** Shown to a signed-in account that isn't an admin: how to make it one (on GitHub, not Cloudflare). */
 function adminSetupCard(me) {
