@@ -2047,9 +2047,18 @@ function regionName(code) {
 const seasonLabel = (y) => `${y}–${String((y + 1) % 100).padStart(2, "0")}`;
 const pct = (n, d) => d ? `${(100 * n / d).toFixed(1)}%` : "-";
 
-async function ftcScoutGql(query, variables) {
-  const r = await fetch(FTCSCOUT_GQL, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query, variables }) });
-  if (!r.ok) throw new Error(`FTCScout answered HTTP ${r.status}`);
+// FTCScout's own gateway gives up after about two minutes; stop waiting a little before that.
+const FTCSCOUT_TIMEOUT_MS = 90 * 1000;
+async function ftcScoutGql(query, variables, timeoutMs = FTCSCOUT_TIMEOUT_MS) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  let r;
+  try {
+    r = await fetch(FTCSCOUT_GQL, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query, variables }), signal: ctl.signal });
+  } catch (e) {
+    throw Object.assign(new Error(ctl.signal.aborted ? `FTCScout didn't answer within ${Math.round(timeoutMs / 1000)} seconds` : "Couldn't reach FTCScout"), { down: true });
+  } finally { clearTimeout(timer); }
+  if (!r.ok) throw Object.assign(new Error(`FTCScout answered HTTP ${r.status}`), { down: r.status >= 500 || r.status === 429 });
   const d = await r.json();
   if (d.errors && d.errors.length) throw new Error(d.errors[0].message || "FTCScout query failed");
   return d.data;
@@ -2091,6 +2100,11 @@ function rookieParts(region, list) {
 }
 let rookieQueue = Promise.resolve();
 function rookieSerial(fn) { const p = rookieQueue.then(fn, fn); rookieQueue = p.catch(() => {}); return p; }
+// When FTCScout times out or is unreachable, every queued region fails at once for the next
+// few minutes instead of each one waiting out its own timeout. Regions already loaded are kept.
+const ROOKIE_PAUSE_MS = 3 * 60 * 1000;
+let rookieDownUntil = 0;
+let rookieCurrent = null;         // { region, since } while a request is out, for the progress line
 
 const rookieMem = new Map();      // region -> Promise<{at, teams: [[number, rookieYear, [seasons]]]}>
 function rookieOneRegion(region, fresh, savedOnly = false) {
@@ -2100,7 +2114,13 @@ function rookieOneRegion(region, fresh, savedOnly = false) {
     const hit = await rookieDb.get(region);
     if (!fresh && hit && Date.now() - hit.at < ROOKIE_CACHE_MS) return hit;
     try {
-      const d = await rookieSerial(() => ftcScoutGql("query($r:RegionOption){teamsSearch(region:$r,limit:100000){number rookieYear activeSeasons}}", { r: region }));
+      const d = await rookieSerial(async () => {
+        if (Date.now() < rookieDownUntil) throw new Error("FTCScout isn't answering right now");
+        rookieCurrent = { region, since: Date.now() };
+        try { return await ftcScoutGql("query($r:RegionOption){teamsSearch(region:$r,limit:100000){number rookieYear activeSeasons}}", { r: region }); }
+        catch (e) { if (e.down) rookieDownUntil = Date.now() + ROOKIE_PAUSE_MS; throw e; }
+        finally { rookieCurrent = null; }
+      });
       const rec = { at: Date.now(), teams: (d.teamsSearch || []).map((t) => [t.number, t.rookieYear, [...new Set(t.activeSeasons || [])].sort()]) };
       rookieDb.put(region, rec);
       return rec;
@@ -2117,8 +2137,14 @@ function rookieOneRegion(region, fresh, savedOnly = false) {
 async function rookieRegionTeams(region, fresh = false, onPart = null, savedOnly = false) {
   const parts = rookieParts(region, await rookieRegions());
   let done = 0;
-  const recs = await Promise.all(parts.map((r) => rookieOneRegion(r, fresh, savedOnly).then((rec) => { done++; if (onPart) onPart(done, parts.length); return rec; },
-    (e) => { done++; if (onPart) onPart(done, parts.length); throw new Error(`${regionName(r)}: ${e.message}`); })));
+  const settled = await Promise.allSettled(parts.map((r) => rookieOneRegion(r, fresh, savedOnly).finally(() => { done++; if (onPart) onPart(done, parts.length); })));
+  const bad = settled.map((x, i) => [x, parts[i]]).filter(([x]) => x.status === "rejected");
+  if (bad.length) {
+    const first = bad[0][0].reason.message;
+    throw new Error(parts.length === 1 ? first :
+      `${first}. ${parts.length - bad.length} of ${parts.length} parts are loaded and kept on this device; try again later for the other ${bad.length}.`);
+  }
+  const recs = settled.map((x) => x.value);
   const merged = new Map();
   for (const rec of recs) for (const t of rec.teams) merged.set(t[0], t);
   return { at: Math.min(...recs.map((r) => r.at)), stale: recs.some((r) => r.stale), teams: [...merged.values()] };
@@ -2206,14 +2232,23 @@ function rookieDropoffCard() {
     const my = ++token;
     const want = R.regions.slice();
     const fresh = mode === "refresh", savedOnly = mode === "saved";
+    if (!savedOnly) rookieDownUntil = 0;      // the admin asked to try: give FTCScout one more chance
     const progress = h("p", { class: "muted small", text: savedOnly ? "Opening saved data…" : "Loading team lists from FTCScout…" });
     body.replaceChildren(progress, savedOnly ? null : h("p", { class: "muted small", text: "Regions load one state or country at a time so FTCScout isn't overloaded. The United States or Worldwide can take several minutes the first time; after that they open from this device for a week." }));
     status.textContent = "";
     const prog = new Map();
-    const onPart = (r) => (d, n) => { prog.set(r, [d, n]); if (my !== token || savedOnly) return;
+    const tick = () => {
+      if (my !== token || savedOnly) return;
       let a = 0, b = 0; for (const [x, y] of prog.values()) { a += x; b += y; }
-      progress.textContent = `Loading team lists from FTCScout… ${a} of ${b} regions`; };
-    const results = await Promise.allSettled(want.map((r) => rookieRegionTeams(r, fresh, onPart(r), savedOnly)));
+      const cur = rookieCurrent;
+      progress.textContent = "Loading team lists from FTCScout…" + (b ? ` ${a} of ${b} regions done.` : "") +
+        (cur ? ` Waiting for ${regionName(cur.region)} (${Math.round((Date.now() - cur.since) / 1000)} s).` : "");
+    };
+    const onPart = (r) => (d, n) => { prog.set(r, [d, n]); tick(); };
+    const ticker = savedOnly ? null : setInterval(tick, 1000);
+    let results;
+    try { results = await Promise.allSettled(want.map((r) => rookieRegionTeams(r, fresh, onPart(r), savedOnly))); }
+    finally { clearInterval(ticker); }
     if (my !== token) return;
     loaded = new Map();
     const failed = [], missing = [];
@@ -2268,7 +2303,8 @@ function rookieDropoffCard() {
 
   function draw(failed = []) {
     const out = failed.map((f) => h("p", { class: "status err", text: f }));
-    if (!loaded.size) { body.replaceChildren(...out, h("p", { class: "muted small", text: "No region data loaded." })); return; }
+    if (failed.length) out.push(h("div", { class: "row" }, btn("Try again", () => load("fetch"), loaded.size ? "small" : "primary")));
+    if (!loaded.size) { body.replaceChildren(...out); return; }
     // All selected regions together, each team counted once even if regions overlap.
     const merged = new Map();
     for (const { teams } of loaded.values()) for (const t of teams) merged.set(t[0], t);
