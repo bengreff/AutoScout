@@ -702,7 +702,7 @@ function updateLoadUI() {
 async function loadEvent(args, { rerenderAfter = true } = {}) {
   if (S.loading) return;
   S.loading = true;
-  loadUI.msg = "Contacting FTCScout…"; loadUI.frac = 0;
+  loadUI.msg = "Reading FTC Events data…"; loadUI.frac = 0;
   updateLoadUI();
   try {
     const r = await act("load", args, (msg, frac) => { loadUI.msg = msg; loadUI.frac = frac; updateLoadUI(); });
@@ -853,7 +853,7 @@ RENDER.setup = async () => {
   const team = h("input", { type: "number", value: d.team, inputmode: "numeric", placeholder: "e.g. 12928" });
   const extra = textInput(d.extra, { placeholder: "e.g. 11225 19013" });
   const search = h("input", { type: "search", value: S.eventSearch.query, placeholder: "Search by meet name or event code", autocomplete: "off" });
-  const searchStatus = h("div", { class: "status", text: S.eventSearch.status || "Search FTCScout events for the selected season." });
+  const searchStatus = h("div", { class: "status", text: S.eventSearch.status || "Search events for the selected season." });
   const results = h("div", { class: "switchlist event-results" });
   let offline = d.offline, history = true;
   const schedule = h("textarea", { rows: 7, spellcheck: "false", placeholder: "Q-1  11225 19013  19564 23213" });
@@ -900,7 +900,7 @@ RENDER.setup = async () => {
       searchStatus.textContent = S.eventSearch.status;
       return;
     }
-    searchStatus.textContent = "Searching FTCScout…";
+    searchStatus.textContent = "Searching events…";
     const r = await runAction("events_search", { season: season.value, query: query }, false);
     if (!r.ok) {
       S.eventSearch.results = [];
@@ -914,7 +914,7 @@ RENDER.setup = async () => {
   const searchBtn = btn("Search meets", searchEvents, "primary");
   search.addEventListener("keydown", (e) => { if (e.key === "Enter") searchEvents(); });
   drawResults();
-  searchStatus.textContent = S.eventSearch.status || "Search FTCScout events for the selected season.";
+  searchStatus.textContent = S.eventSearch.status || "Search events for the selected season.";
   const fileIn = h("input", { type: "file", accept: ".json,application/json", hidden: true, onchange: async (e) => {
     const f = e.target.files[0];
     if (!f) return;
@@ -3202,3 +3202,17 @@ async function start() {
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 }
 start();
+
+// When the FTC Events data on this site was last refreshed (written by mirror/crawl.mjs).
+(function showDataAge() {
+  const el = document.getElementById("dataAsOf");
+  if (!el) return;
+  fetch("data/v1/_meta.json", { cache: "no-cache" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((m) => {
+      if (!m || !m.generatedAt) return;
+      const t = new Date(m.generatedAt);
+      el.textContent = `Data last updated ${t.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}.`;
+    })
+    .catch(() => {});
+})();

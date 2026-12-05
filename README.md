@@ -4,6 +4,8 @@ AutoScout 4.1.0 as a website. It runs on a Mac, a Windows PC, an iPhone or an An
 
 It is not a rewrite. The website runs the desktop file `AutoScout.py`, unchanged, inside the browser, using Pyodide (Python compiled to WebAssembly). Every number, table column, chart and piece of wording comes from that file. To update the website to a new AutoScout version, replace `AutoScout.py` and publish again. 
 
+**This copy reads FIRST's FTC Events API instead of api.ftcscout.org** (FTCScout's data service went down on 2026-12-05). A GitHub Action runs FTCScout's own open-source code on the FTC Events data every 10 minutes and publishes the results with the site, so the statistics match FTCScout's. See [mirror/README.md](mirror/README.md); it needs an FTC Events API key stored as the repository secret `FTC_API_KEY`.
+
 ## Publish it on GitHub Pages (about 5 minutes)
 
 1. On github.com, create a new public repository (for example `autoscout-web`), or use an existing one.

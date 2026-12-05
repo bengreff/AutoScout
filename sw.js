@@ -50,6 +50,8 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin === self.location.origin) {
+    // FTC Events data (data/v1/): always from the network; the engine keeps its own offline copy.
+    if (url.pathname.includes("/data/v1/")) return;
     e.respondWith(networkFirst(e));
     return;
   }

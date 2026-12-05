@@ -17,6 +17,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import time
 import types
@@ -88,12 +89,14 @@ SESSIONS_DIR = os.path.join(A.default_cache_dir(), "web_sessions")
 _OPENED: list[str] = []                # URLs the engine asked webbrowser to open
 
 
-def _xhr_get(url: str, timeout: float) -> str:
+def _xhr_get(url: str, timeout: float, fresh: bool = False) -> str:
     last = None
     for attempt in range(3):
         req = js.XMLHttpRequest.new()
         req.open("GET", url, False)
         req.setRequestHeader("Accept", "application/json")
+        if fresh:                        # mirror files change every few minutes: revalidate, never reuse silently
+            req.setRequestHeader("Cache-Control", "no-cache")
         try:
             req.send(None)
         except Exception as e:           # network down, DNS, CORS, timeout
@@ -124,8 +127,135 @@ def _pause(attempt: int) -> None:
             pass
 
 
+# --------------------------------------------------------------------------- #
+# Data source: the FTC Events mirror on this site instead of api.ftcscout.org
+# --------------------------------------------------------------------------- #
+# A GitHub Action (mirror/ in this repository) reads FIRST's FTC Events API every few
+# minutes, runs FTCScout's own open-source server code on it, and saves each FTCScout
+# REST answer AutoScout uses as a file under data/v1/. The engine still asks for FTCScout
+# URLs (so its cache and saved sessions are unchanged); they are read from those files.
+FTCSCOUT_REST = "https://api.ftcscout.org/rest/v1/"
+MIRROR_BASE = "data/v1/"                      # relative to worker.js: this site's data folder
+MIRROR_SEASON = 2026                          # the season the mirror carries (FTCScout CURRENT_SEASON)
+if isinstance(getattr(A, "_DEFAULTS", None), dict):
+    A._DEFAULTS["season"] = MIRROR_SEASON         # new visitors start on the season that has data
+# FTCScout answers these with an empty list when there is nothing to show; the mirror
+# saves no file for them, so a missing file means [] here too.
+_EMPTY_LIST_IF_MISSING = (re.compile(r"^teams/\d+/(events/\d+|awards|matches)(\?.*)?$"),
+                          re.compile(r"^events/\d+/[^/?]+/(teams|awards)$"))
+_TEAM_INDEX: list | None = None
+
+
+def mirror_path(rest_path: str) -> str:
+    """FTCScout REST path -> mirror file (same rule as mirror/crawl.mjs):
+    teams/12928/quick-stats?season=2026 -> teams/12928/quick-stats/season-2026.json"""
+    path, _, query = rest_path.partition("?")
+    params = sorted(urllib.parse.parse_qsl(query, keep_blank_values=True))
+    return path.strip("/") + "".join(f"/{k}-{v}" for k, v in params) + ".json"
+
+
+def _team_index(timeout: float) -> list:
+    global _TEAM_INDEX
+    if _TEAM_INDEX is None:
+        _TEAM_INDEX = json.loads(_xhr_get(MIRROR_BASE + "teams/index.json", timeout, fresh=True))
+    return _TEAM_INDEX
+
+
+def search_teams_local(teams: list, text: str, limit: int) -> list:
+    """FTCScout's /teams/search on the mirror's team list. A number matches teams whose number
+    starts with it (all of them, in order, as FTCScout does); words match team names."""
+    text = (text or "").strip()
+    if not text:
+        return teams[:limit]
+    if text.isdigit():
+        return sorted((t for t in teams if str(t.get("number", "")).startswith(text)), key=lambda t: t["number"])
+    low = text.lower()
+    words = low.split()
+    ranked = []
+    for t in teams:
+        name = str(t.get("name") or "").lower()
+        if name == low:
+            r = 0
+        elif name.startswith(low):
+            r = 1
+        elif any(w.startswith(low) for w in name.split()):
+            r = 2
+        elif low in name:
+            r = 3
+        elif all(w in name for w in words):
+            r = 4
+        else:
+            continue
+        ranked.append((r, len(name), t["number"], t))
+    ranked.sort(key=lambda x: x[:3])
+    return [x[3] for x in ranked[:limit]]
+
+
+def search_events_local(events: list, text: str, limit: int | None) -> list:
+    """FTCScout's /events/search/<season> on the mirror's event list: event codes first
+    (exact, then prefix), then event names ranked like team names."""
+    text = (text or "").strip()
+    if not text:
+        return events[:limit] if limit else events
+    low = text.lower()
+    words = low.split()
+    ranked = []
+    for e in events:
+        code = str(e.get("code") or "").lower()
+        name = str(e.get("name") or "").lower()
+        if code == low:
+            r = 0
+        elif code.startswith(low):
+            r = 1
+        elif name == low:
+            r = 2
+        elif name.startswith(low):
+            r = 3
+        elif any(w.startswith(low) for w in name.split()):
+            r = 4
+        elif low in name:
+            r = 5
+        elif all(w in name for w in words):
+            r = 6
+        else:
+            continue
+        ranked.append((r, str(e.get("start") or ""), code, e))
+    ranked.sort(key=lambda x: x[:3])
+    found = [x[3] for x in ranked]
+    return found[:limit] if limit else found
+
+
+def _mirror_get(url: str, timeout: float) -> str:
+    if not url.startswith(FTCSCOUT_REST):
+        return _xhr_get(url, timeout)
+    rest = url[len(FTCSCOUT_REST):]
+    q = urllib.parse.parse_qs(rest.partition("?")[2])
+    limit = int((q.get("limit") or ["0"])[0] or 0) or None
+    if rest.startswith("teams/search"):
+        found = search_teams_local(_team_index(timeout), (q.get("searchText") or [""])[0], limit or 30)
+        return json.dumps(found)
+    if rest.startswith("events/search/"):
+        season = rest.partition("?")[0].rstrip("/").rsplit("/", 1)[-1]
+        try:
+            events = json.loads(_xhr_get(f"{MIRROR_BASE}events/search/{season}.json", timeout, fresh=True))
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            events = []
+        return json.dumps(search_events_local(events, (q.get("searchText") or [""])[0], limit))
+    try:
+        return _xhr_get(MIRROR_BASE + mirror_path(rest), timeout, fresh=True)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        if any(p.match(rest) for p in _EMPTY_LIST_IF_MISSING):
+            return "[]"
+        msg = f"Not in the FTC Events data yet: {rest.split('?')[0]}"
+        raise urllib.error.HTTPError(url, 404, msg, {}, io.BytesIO(msg.encode("utf-8")))
+
+
 if js is not None:
-    A.FTCScoutClient._http_get = classmethod(lambda cls, url, timeout: _xhr_get(url, timeout))
+    A.FTCScoutClient._http_get = classmethod(lambda cls, url, timeout: _mirror_get(url, timeout))
 
 import webbrowser                      # noqa: E402
 
@@ -256,7 +386,7 @@ class FakeApp:
     """What the desktop pages expect of the main window."""
 
     def __init__(self):
-        self.session = A.Session(season=int(A.config.get("season", 2025) or 2025))
+        self.session = A.Session(season=int(A.config.get("season", MIRROR_SEASON) or MIRROR_SEASON))
         self.status = Rec()
         self.errors: list = []
         self.font_bold = self.font_big = self.font_title = None
@@ -495,7 +625,7 @@ def view_competition(o):
 
 def view_setup(o):
     p = probe(A.SetupTab)
-    p.season_var.set(str(A.config.get("season", 2025)))
+    p.season_var.set(str(A.config.get("season", MIRROR_SEASON)))
     p.event_var.set(A.config.get("event_code", ""))
     p.team_var.set(str(A.config.get("my_team", 0) or ""))
     p.refresh()
@@ -1401,7 +1531,7 @@ def act_import(a):
 
 
 def act_new(a):
-    APP.session = A.Session(season=int(A.config.get("season", 2025) or 2025))
+    APP.session = A.Session(season=int(A.config.get("season", MIRROR_SEASON) or MIRROR_SEASON))
     A.config.save({"last_session": ""})
     return {"ok": True}
 

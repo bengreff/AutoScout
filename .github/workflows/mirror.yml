@@ -1,0 +1,168 @@
+# Reads FIRST's FTC Events API, runs FTCScout's own server code on it, saves the FTCScout REST
+# answers AutoScout uses as static files under data/v1/, and publishes the site with them to
+# GitHub Pages. See mirror/README.md. Needs the repository secret FTC_API_KEY.
+name: FTC Events data + publish
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # quick: re-read events happening today
+    - cron: "37 8 * * *"     # full (08:37 UTC): team list, every event of the last month, future rosters
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "partial (events happening today) or full"
+        type: choice
+        options: [partial, full]
+        default: partial
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write            # to delete superseded database caches
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ftcscout
+          POSTGRES_PASSWORD: ftcscout
+          POSTGRES_DB: ftcscout
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ftcscout" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      SEASON: "2026"
+      DATABASE_URL: postgres://ftcscout:ftcscout@localhost:5432/ftcscout
+      PGPASSWORD: ftcscout
+      NODE_ENV: production
+      SYNC_DB: "1"
+      SYNC_API: "0"
+      CACHE_REQ: "0"
+      LOGGING: "0"
+      PORT: "4000"
+      FRONTEND_CODE: autoscout-mirror
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check the FTC Events API key
+        id: key
+        env:
+          FTC_API_KEY: ${{ secrets.FTC_API_KEY }}
+        run: |
+          if [ -z "$FTC_API_KEY" ]; then
+            # Not an error: until the key is set, runs end here quietly (no failure emails every 10 minutes).
+            echo "::notice::The repository secret FTC_API_KEY is not set yet, so nothing was synced or published. See mirror/README.md."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
+            -H "Authorization: Basic $FTC_API_KEY" "https://ftc-api.firstinspires.org/v2.0/$SEASON/teams?teamNumber=12928")
+          echo "FTC Events API answered HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::FTC Events API rejected the key (HTTP $code). FTC_API_KEY must be base64 of username:key. See mirror/README.md."
+            exit 1
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Choose sync mode
+        if: steps.key.outputs.ok == 'true'
+        id: mode
+        run: |
+          mode=partial
+          if [ "${{ github.event.schedule }}" = "37 8 * * *" ] || [ "${{ inputs.mode }}" = "full" ]; then mode=full; fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Sync mode: $mode"
+
+      - name: Restore the database from the last run
+        if: steps.key.outputs.ok == 'true'
+        id: dbcache
+        uses: actions/cache/restore@v4
+        with:
+          path: db.dump
+          key: mirror-db-${{ github.run_id }}
+          restore-keys: mirror-db-
+
+      - name: Load the database
+        if: steps.key.outputs.ok == 'true'
+        run: |
+          if [ -f db.dump ]; then
+            pg_restore -h localhost -U ftcscout -d ftcscout --no-owner --no-privileges db.dump
+            echo "Restored $(du -h db.dump | cut -f1) from ${{ steps.dbcache.outputs.cache-matched-key }}"
+          else
+            echo "No saved database: this run loads the whole season (can take an hour)."
+          fi
+
+      - name: Cache the FTCScout build
+        if: steps.key.outputs.ok == 'true'
+        id: buildcache
+        uses: actions/cache@v4
+        with:
+          path: ftcscout
+          key: ftcscout-${{ hashFiles('mirror/setup-ftcscout.sh', 'mirror/mirror-sync.ts') }}
+
+      - name: Build FTCScout's server
+        if: steps.key.outputs.ok == 'true' && steps.buildcache.outputs.cache-hit != 'true'
+        run: bash mirror/setup-ftcscout.sh "$PWD/ftcscout"
+
+      - name: Sync from FTC Events
+        if: steps.key.outputs.ok == 'true'
+        env:
+          FTC_API_KEY: ${{ secrets.FTC_API_KEY }}
+          MIRROR_MODE: ${{ steps.mode.outputs.mode }}
+        working-directory: ftcscout/packages/server
+        run: node dist/mirror-sync.js 2>&1 | grep -v "^Making a request to" | tail -n 200
+
+      - name: Save the database
+        if: steps.key.outputs.ok == 'true'
+        run: pg_dump -h localhost -U ftcscout -Fc ftcscout > db.dump && du -h db.dump
+
+      - uses: actions/cache/save@v4
+        if: steps.key.outputs.ok == 'true'
+        with:
+          path: db.dump
+          key: mirror-db-${{ github.run_id }}
+
+      - name: Delete older database caches
+        if: steps.key.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key mirror-db- --sort created_at --order desc --limit 100 --json id,key \
+            --jq '.[1:][] | .id' | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done
+
+      - name: Build the site with fresh data
+        if: steps.key.outputs.ok == 'true'
+        run: |
+          mkdir -p _site
+          git ls-files -z | grep -z -v -E '^(\.github|mirror)/' | xargs -0 cp --parents -t _site
+          (cd ftcscout/packages/server && node dist/index.js > "$RUNNER_TEMP/server.log" 2>&1 &)
+          for i in $(seq 90); do curl -s -o /dev/null http://127.0.0.1:4000/rest/v1/teams/1 && break; sleep 1; done
+          node mirror/crawl.mjs http://127.0.0.1:4000/rest/v1 _site/data/v1 "$SEASON"
+          du -sh _site
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.key.outputs.ok == 'true'
+        with:
+          path: _site
+
+      - id: deploy
+        if: steps.key.outputs.ok == 'true'
+        uses: actions/deploy-pages@v4
