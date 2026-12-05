@@ -26,8 +26,9 @@ grep -q 'process.env.FTC_API_BASE' "$api" || { echo "FTC_API_BASE patch did not 
 cp "$here/mirror-sync.ts" "$dest/packages/server/src/mirror-sync.ts"
 
 cd "$dest"
-# All workspaces, as FTCScout's Dockerfile does: some of the server's type packages come in via web.
-npm ci --no-audit --no-fund
+# All workspaces with dev tools (TypeScript, husky), as FTCScout's Dockerfile does (`npm install --include=dev`);
+# some of the server's type packages come in via web. --include=dev matters when NODE_ENV=production.
+npm ci --no-audit --no-fund --include=dev
 npm run common:build
 npm run server:build
 test -f packages/server/dist/mirror-sync.js
