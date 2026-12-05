@@ -1,0 +1,88 @@
+# Manual test of the mirror pipeline on GitHub's runners without an FTC Events key: FTCScout is
+# pointed at mirror/test/mock-ftc-api.mjs serving saved FTC Events responses (downloaded at test
+# time from github.com/nesetkab/ftc-pitstop, not stored here). Builds, syncs, dumps and restores
+# the database, syncs again, crawls. Never publishes. Also warms the FTCScout build cache.
+name: Mirror test (saved responses)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ftcscout
+          POSTGRES_PASSWORD: ftcscout
+          POSTGRES_DB: ftcscout
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ftcscout" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      SEASON: "2026"
+      DATABASE_URL: postgres://ftcscout:ftcscout@localhost:5432/ftcscout
+      PGPASSWORD: ftcscout
+      NODE_ENV: production
+      SYNC_DB: "1"
+      SYNC_API: "0"
+      CACHE_REQ: "0"
+      LOGGING: "0"
+      PORT: "4000"
+      FRONTEND_CODE: autoscout-mirror
+      FTC_API_KEY: none
+      FTC_API_BASE: http://127.0.0.1:8099/v2.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download saved FTC Events responses
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/nesetkab/ftc-pitstop.git "$RUNNER_TEMP/pitstop"
+          git -C "$RUNNER_TEMP/pitstop" sparse-checkout set tests/fixtures/ftc
+          ls "$RUNNER_TEMP/pitstop/tests/fixtures/ftc/2026"
+
+      - name: Cache the FTCScout build
+        id: buildcache
+        uses: actions/cache@v4
+        with:
+          path: ftcscout
+          key: ftcscout-${{ hashFiles('mirror/setup-ftcscout.sh', 'mirror/mirror-sync.ts') }}
+
+      - name: Build FTCScout's server
+        if: steps.buildcache.outputs.cache-hit != 'true'
+        run: bash mirror/setup-ftcscout.sh "$PWD/ftcscout"
+
+      - name: Sync, dump, restore, sync again
+        run: |
+          node mirror/test/mock-ftc-api.mjs "$RUNNER_TEMP/pitstop/tests/fixtures/ftc" 8099 > "$RUNNER_TEMP/mock.log" 2>&1 &
+          sleep 2
+          (cd ftcscout/packages/server && node dist/mirror-sync.js | grep "\[mirror\]")
+          pg_dump -h localhost -U ftcscout -Fc ftcscout > db.dump && du -h db.dump
+          psql -h localhost -U ftcscout -d postgres -qc "DROP DATABASE ftcscout" -c "CREATE DATABASE ftcscout"
+          pg_restore -h localhost -U ftcscout -d ftcscout --no-owner --no-privileges db.dump
+          (cd ftcscout/packages/server && MIRROR_MODE=full node dist/mirror-sync.js | grep "\[mirror\]")
+
+      - name: Crawl
+        run: |
+          mkdir -p _site
+          git ls-files -z | grep -z -v -E '^(\.github|mirror)/' | xargs -0 cp --parents -t _site
+          (cd ftcscout/packages/server && node dist/index.js > "$RUNNER_TEMP/server.log" 2>&1 &)
+          for i in $(seq 90); do curl -s -o /dev/null http://127.0.0.1:4000/rest/v1/teams/1 && break; sleep 1; done
+          node mirror/crawl.mjs http://127.0.0.1:4000/rest/v1 _site/data/v1 "$SEASON"
+          du -sh _site
+          test -s _site/data/v1/events/2026/USAZGIQ/matches.json
+          test -s _site/data/v1/events/search/2026.json
+
+      - name: Cache listing command
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh cache list --repo "$GITHUB_REPOSITORY" --key ftcscout- --sort created_at --order desc --limit 5 --json id,key
