@@ -6,7 +6,7 @@ name: FTC Events data + publish
 on:
   schedule:
     - cron: "*/10 * * * *"   # quick: re-read events happening today
-    - cron: "37 8 * * *"     # full (08:37 UTC): team list, every event of the last month, future rosters
+    - cron: "37 8 * * *"     # nightly backfill (08:37 UTC): team list, every event of the season, future rosters
   workflow_dispatch:
     inputs:
       mode:
@@ -88,7 +88,7 @@ jobs:
         run: |
           mode="${{ inputs.mode }}"
           [ -z "$mode" ] && mode=partial
-          if [ "${{ github.event.schedule }}" = "37 8 * * *" ]; then mode=full; fi
+          if [ "${{ github.event.schedule }}" = "37 8 * * *" ]; then mode=backfill; fi   # nightly: whole season (~45 min, 02:37 Central)
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "Sync mode: $mode"
 
