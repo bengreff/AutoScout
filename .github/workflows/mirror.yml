@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "partial (events happening today) or full"
+        description: "partial (events happening today), full (last month) or backfill (whole season, slow)"
         type: choice
-        options: [partial, full]
+        options: [partial, full, backfill]
         default: partial
   push:
     branches: [main]
@@ -86,8 +86,9 @@ jobs:
         if: steps.key.outputs.ok == 'true'
         id: mode
         run: |
-          mode=partial
-          if [ "${{ github.event.schedule }}" = "37 8 * * *" ] || [ "${{ inputs.mode }}" = "full" ]; then mode=full; fi
+          mode="${{ inputs.mode }}"
+          [ -z "$mode" ] && mode=partial
+          if [ "${{ github.event.schedule }}" = "37 8 * * *" ]; then mode=full; fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "Sync mode: $mode"
 

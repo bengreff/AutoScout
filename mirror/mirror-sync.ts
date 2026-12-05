@@ -19,7 +19,21 @@ async function main() {
     initDynamicEntities();
 
     const season = CURRENT_SEASON;
-    const full = process.env.MIRROR_MODE === "full";
+    const mode = process.env.MIRROR_MODE || "partial"; // partial | full | backfill
+    const full = mode === "full" || mode === "backfill";
+
+    if (mode === "backfill") {
+        // Forget what was loaded, so FTCScout's loaders read every event of the season (slow).
+        await DataHasBeenLoaded.update({ season }, { matches: false, awards: false });
+    } else {
+        // On an empty database FTCScout's loaders read the whole season before anything can be
+        // published. Mark matches/awards as loaded so this run reads only what its mode asks for
+        // (partial: events happening today); a "backfill" run fills in the rest of the season.
+        if (!(await DataHasBeenLoaded.matchesHaveBeenLoaded(season)))
+            await DataHasBeenLoaded.create({ season, matches: true }).save();
+        if (!(await DataHasBeenLoaded.awardsHaveBeenLoaded(season)))
+            await DataHasBeenLoaded.create({ season, awards: true }).save();
+    }
     const t0 = Date.now();
     const step = async (name: string, fn: () => Promise<unknown>) => {
         const t = Date.now();
@@ -35,7 +49,7 @@ async function main() {
     await step("awards", () => loadAllAwards(season, full ? LoadType.Full : LoadType.Partial));
     if (full) await step("future events", () => loadFutureEvents(season));
 
-    console.info(`[mirror] sync (${full ? "full" : "partial"}) finished in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    console.info(`[mirror] sync (${mode}) finished in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
     await DATA_SOURCE.destroy();
 }
 
